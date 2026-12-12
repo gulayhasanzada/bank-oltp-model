@@ -1,4 +1,4 @@
-"""Command line entry point: uv run bankmodel generate | check | apply."""
+"""Command line entry point: uv run bankmodel generate | check | apply | seed."""
 
 from __future__ import annotations
 
@@ -82,11 +82,45 @@ def apply(root: Path) -> int:
     return subprocess.run(cmd, cwd=root).returncode
 
 
+def seed(root: Path, seed_value: int, output: Path | None) -> int:
+    """Generate test data and load it into the database (or only write the SQL with --output)."""
+    import time
+
+    from bankmodel.seed import generate as generate_seed
+
+    started = time.monotonic()
+    db = generate_seed(seed_value)
+    sql = db.sql().encode("utf-8")
+    counts = db.counts()
+    width = max(len(t) for t in counts)
+    for table, n in counts.items():
+        print(f"  {table:<{width}}  {n:>9,}")
+    print(f"generated {sum(counts.values()):,} rows in {len(counts)} tables ({time.monotonic() - started:.0f}s, seed {seed_value})")
+    if output:
+        output.write_bytes(sql)
+        print(f"written  {output} ({len(sql) / 1e6:.1f} MB)")
+        return 0
+    cmd = [
+        "docker", "compose", "exec", "-T", "postgres",
+        "sh", "-c", 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+    ]
+    result = subprocess.run(cmd, cwd=root, input=sql)
+    if result.returncode == 0:
+        print(f"loaded in {time.monotonic() - started:.0f}s")
+    return result.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bankmodel", description="Bank OLTP data model generator")
-    parser.add_argument("command", choices=("generate", "check", "apply"))
+    parser.add_argument("command", choices=("generate", "check", "apply", "seed"))
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="project root (default: current directory)")
+    parser.add_argument("--seed", type=int, default=None, help="seed: random seed for the test data")
+    parser.add_argument("--output", type=Path, default=None, help="seed: write the SQL to this file instead of loading it")
     args = parser.parse_args(argv)
+    if args.command == "seed":
+        from bankmodel.seed import DEFAULT_SEED
+
+        return seed(args.root.resolve(), args.seed if args.seed is not None else DEFAULT_SEED, args.output)
     action = {"generate": generate, "check": check, "apply": apply}[args.command]
     return action(args.root.resolve())
 
