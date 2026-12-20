@@ -1,12 +1,14 @@
 [project]
 name = "bankmodel"
-version = "0.1.0"
-description = "Bank OLTP data model (PostgreSQL 18, Azerbaijan): deterministic generator of conceptual, logical and physical model docs and DDL"
+version = "0.2.0"
+description = "Bank OLTP data model (PostgreSQL 18, Azerbaijan): model docs and DDL generator, test data, day-by-day bank simulator and ETL into a star-schema warehouse"
 authors = [
     { name = "ghesenzade", email = "hesenzade.g1@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "psycopg[binary]>=3.2",
+]
 
 [project.scripts]
 bankmodel = "bankmodel.cli:main"

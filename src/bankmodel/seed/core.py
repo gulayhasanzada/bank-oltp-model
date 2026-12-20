@@ -159,6 +159,20 @@ class Db:
     def counts(self) -> dict[str, int]:
         return {f"{self.schema[t]}.{t}": len(self.rows[t]) for t in self.load_order()}
 
+    def copy_lines(self, table: str):
+        """COPY text-format lines for the collected rows of one table (raises on missing NOT NULL values)."""
+        cols = self.cols[table]
+        defaults = [_literal_default(c.default) for c in cols]
+        required = [c.name for c in cols if not c.optional and _literal_default(c.default) is None]
+        for row in self.rows[table]:
+            missing = [c for c in required if row.get(c) is None]
+            if missing:
+                raise ValueError(f"{table}: NOT NULL columns without value {missing} in row {row}")
+            yield "\t".join(_copy_value(row.get(c.name, d)) for c, d in zip(cols, defaults))
+
+    def copy_statement(self, table: str) -> str:
+        return f"COPY {self.schema[table]}.{table} ({', '.join(self.colnames[table])}) FROM stdin"
+
     def sql(self) -> str:
         order = self.load_order()
         out = [
@@ -168,21 +182,32 @@ class Db:
             "TRUNCATE " + ", ".join(f"{self.schema[t]}.{t}" for t in order) + ";",
         ]
         for table in order:
-            rows = self.rows[table]
-            if not rows:
+            if not self.rows[table]:
                 continue
-            cols = self.cols[table]
-            out.append(f"COPY {self.schema[table]}.{table} ({', '.join(c.name for c in cols)}) FROM stdin;")
-            defaults = [_literal_default(c.default) for c in cols]
-            required = [c.name for c in cols if not c.optional and _literal_default(c.default) is None]
-            for row in rows:
-                missing = [c for c in required if row.get(c) is None]
-                if missing:
-                    raise ValueError(f"{table}: NOT NULL columns without value {missing} in row {row}")
-                out.append("\t".join(_copy_value(row.get(c.name, d)) for c, d in zip(cols, defaults)))
+            out.append(self.copy_statement(table) + ";")
+            out.extend(self.copy_lines(table))
             out.append("\\.")
         out += ["COMMIT;", "ANALYZE;", ""]
         return "\n".join(out)
+
+    def copy_into(self, conn, truncate: bool = False) -> None:
+        """Load the collected rows through an open psycopg connection (the caller owns the transaction)."""
+        order = self.load_order()
+        with conn.cursor() as cur:
+            if truncate:
+                cur.execute("TRUNCATE " + ", ".join(f"{self.schema[t]}.{t}" for t in order))
+            for table in order:
+                if not self.rows[table]:
+                    continue
+                with cur.copy(self.copy_statement(table)) as copy:
+                    batch: list[str] = []
+                    for line in self.copy_lines(table):
+                        batch.append(line)
+                        if len(batch) == 5000:
+                            copy.write("\n".join(batch) + "\n")
+                            batch = []
+                    if batch:
+                        copy.write("\n".join(batch) + "\n")
 
 
 def _copy_value(v) -> str:

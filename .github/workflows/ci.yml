@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  model:
+    name: Model, docs and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Model is valid and generated files are up to date
+        run: uv run bankmodel check
+      - name: Unit tests (model, docs determinism, seed invariants, simulator/ETL building blocks)
+        run: uv run python -m unittest discover tests -v
+
+  pipeline:
+    name: PostgreSQL pipeline (seed → simulate → ETL)
+    runs-on: ubuntu-latest
+    needs: model
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: bank
+          POSTGRES_USER: bank
+          POSTGRES_PASSWORD: bank
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bank -d bank"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: bank
+      POSTGRES_USER: bank
+      POSTGRES_PASSWORD: bank
+      DWH_DB: dwh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Integration test (own databases; business invariants, reconciliation, SCD2)
+        env:
+          BANKMODEL_DB_TESTS: "1"
+        run: uv run python -m unittest tests.test_pipeline -v
+      - name: CLI smoke test
+        run: |
+          uv run bankmodel apply
+          uv run bankmodel seed > /dev/null
+          uv run bankmodel simulate --days 3
+          uv run bankmodel etl
+          # live mode: play events on a fast clock, stop it mid-day, then resume from the committed events
+          # (the venv's entry point directly, so the signal reaches the simulator and not only the uv wrapper)
+          timeout 20 .venv/bin/bankmodel simulate --live --speed 20000 --quiet || test $? -eq 124
+          uv run bankmodel simulate --days 2
+          uv run bankmodel etl
+      - name: Warehouse reconciles with the source
+        run: |
+          uv run python - <<'EOF'
+          from pathlib import Path
+          from bankmodel.db import connect
+          with connect(Path("."), "dwh") as conn:
+              rows = conn.execute("SELECT check_name, source_value, warehouse_value FROM etl.reconciliation").fetchall()
+          for name, a, b in rows:
+              print(f"{'OK  ' if a == b else 'FAIL'} {name}: {a} / {b}")
+          raise SystemExit(0 if all(a == b for _, a, b in rows) else 1)
+          EOF
